@@ -1,9 +1,13 @@
 import os
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, Security
 from fastapi.security import APIKeyHeader
+
+from database import database_manager as database
 from api.transaction_context import TransactionContextModel
 from models.predictor import CreditCardFraudTransactionPredictor
 
@@ -12,6 +16,11 @@ base_dir = Path(__file__).resolve().parent.parent
 
 api_key_header = APIKeyHeader(name="x-api-key")
 predictor = CreditCardFraudTransactionPredictor()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    database.create_database()
+    yield
 
 app = FastAPI(
     title="API de détection de fraude bancaire",
@@ -62,5 +71,10 @@ def health_endpoint():
     }
 )
 def predict_endpoint(application: TransactionContextModel):
+
+    start_time = time.time()
     result = predictor.predict(application)
+    end_time = time.time()
+    database.save_prediction(application.model_dump(), result['prediction'], result['probability'], end_time - start_time, application.id)
+
     return result
