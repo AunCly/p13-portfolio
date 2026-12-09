@@ -17,4 +17,13 @@ dependencies = [
     "shap>=0.54.1",
     "six>=1.17.0",
     "xgboost>=3.4.1",
+    "fastapi[standard]>=0.138.1",
+    "streamlit>=1.66.1",
+    "dotenv>=0.9.9",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.18.1",
+    "pytest>=9.2.0",
 ]
