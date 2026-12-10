@@ -3,9 +3,6 @@ name: Test and deploy
 on:
   push:
     branches: [ main ]
-    paths-ignore:
-      - 'data/rafined/dataset.csv'
-      - 'pipeline/**'
 
 jobs:
   test:
