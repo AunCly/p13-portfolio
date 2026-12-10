@@ -1,12 +1,14 @@
 """Dashboard Streamlit : front-end de l'API de détection de fraude bancaire.
 
 Aucune logique de Machine Learning ici : l'application interroge l'API FastAPI
-et affiche ses réponses.
+et affiche ses réponses, ainsi que les rapports de drift produits par le notebook
+notebooks/drift_analysis.ipynb.
 """
 import json
 import os
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
@@ -20,6 +22,14 @@ TIMEOUT_SECONDS = 30
 
 # Transactions réelles utilisées pour pré-remplir le formulaire (optionnel)
 SAMPLE_PATH = Path(__file__).resolve().parent.parent / "data" / "raw" / "test.csv"
+
+# Rapports de drift générés par notebooks/drift_analysis.ipynb
+DRIFT_REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports" / "drift"
+DRIFT_SOURCES = {
+    "api": "Appels réels à l'API",
+    "simulation": "Simulation sans drift (test.csv inchangé)",
+    "drift_simulation": "Simulation avec drift (test.csv modifié)",
+}
 
 # Valeurs acceptées par l'API (identiques aux Literal de TransactionContextModel)
 CATEGORIES = {
@@ -75,6 +85,13 @@ FLAGS = {
     "billing_shipping_mismatch": "Adresses de facturation et livraison différentes",
     "is_ai_generated_scam_attempt": "Tentative d'arnaque générée par IA",
 }
+
+
+# Nombre de colonnes du formulaire (la page est en mise en page large)
+FORM_COLUMNS = 3
+
+# Clés des widgets du formulaire, à conserver quand on change de page
+FORM_KEYS = [*CATEGORIES, *FLAGS, *(name for group in NUMERICS.values() for name in group)]
 
 
 class ApiError(Exception):
@@ -157,22 +174,22 @@ def transaction_form() -> dict | None:
     """Affiche le formulaire et renvoie la transaction saisie lorsqu'il est soumis."""
     with st.form("transaction"):
         st.subheader("Marchand et carte")
-        columns = st.columns(2)
+        columns = st.columns(FORM_COLUMNS)
         for index, (name, config) in enumerate(CATEGORIES.items()):
-            with columns[index % 2]:
+            with columns[index % FORM_COLUMNS]:
                 st.selectbox(config["label"], config["options"], key=name)
 
         for title, group in NUMERICS.items():
             st.subheader(title)
-            columns = st.columns(2)
+            columns = st.columns(FORM_COLUMNS)
             for index, (name, config) in enumerate(group.items()):
-                with columns[index % 2]:
+                with columns[index % FORM_COLUMNS]:
                     numeric_input(name, config)
 
         st.subheader("Signaux de risque")
-        columns = st.columns(2)
+        columns = st.columns(FORM_COLUMNS)
         for index, (name, label) in enumerate(FLAGS.items()):
-            with columns[index % 2]:
+            with columns[index % FORM_COLUMNS]:
                 st.checkbox(label, key=name)
 
         submitted = st.form_submit_button("Analyser la transaction", type="primary", width="stretch")
@@ -180,8 +197,7 @@ def transaction_form() -> dict | None:
     if not submitted:
         return None
 
-    fields = [*CATEGORIES, *FLAGS, *(name for group in NUMERICS.values() for name in group)]
-    return {name: st.session_state[name] for name in fields}
+    return {name: st.session_state[name] for name in FORM_KEYS}
 
 
 def show_prediction(result: dict) -> None:
@@ -195,20 +211,17 @@ def show_prediction(result: dict) -> None:
     st.metric("Probabilité de fraude", f"{probability:.1%}".replace(".", ","))
     st.progress(probability)
 
+    threshold = result.get("threshold")
+    if threshold is not None:
+        st.caption(f"Seuil d'alerte : {threshold:.0%} (choisi pour minimiser le coût total de la fraude)")
 
-def main() -> None:
-    st.set_page_config(page_title="Détection de fraude bancaire", page_icon="💳", layout="centered")
-    st.title("Détection de fraude bancaire")
+
+def prediction_page() -> None:
+    st.title("Prédiction")
     st.caption("Renseignez le contexte d'une transaction par carte pour estimer son risque de fraude.")
 
-    with st.sidebar:
-        st.header("API")
-        if api_is_alive():
-            st.success(f"Connectée ({API_URL})")
-        else:
-            st.error(f"Injoignable ({API_URL})")
-
-        if load_sample_transactions() is not None:
+    if load_sample_transactions() is not None:
+        with st.sidebar:
             st.header("Exemple")
             st.button(
                 "Charger une transaction aléatoire",
@@ -220,21 +233,167 @@ def main() -> None:
                 st.caption(f"Transaction chargée : n° {st.session_state['sample_id']}")
 
     init_defaults()
-    payload = transaction_form()
+    form_column, result_column = st.columns([3, 1], gap="large")
 
-    if payload is not None:
-        try:
-            with st.spinner("Interrogation de l'API…"):
-                result = call_api("POST", "/predict", payload)
-            st.session_state["last"] = {"payload": payload, "result": result}
-        except ApiError as error:
-            st.error(str(error))
+    with form_column:
+        payload = transaction_form()
 
-    # Le dernier résultat reste affiché après les interactions suivantes
-    last = st.session_state.get("last")
-    if last:
-        st.divider()
-        show_prediction(last["result"])
+    with result_column:
+        st.subheader("Résultat")
+        if payload is not None:
+            try:
+                with st.spinner("Interrogation de l'API…"):
+                    result = call_api("POST", "/predict", payload)
+                st.session_state["last"] = {"payload": payload, "result": result}
+            except ApiError as error:
+                st.error(str(error))
+
+        # Le dernier résultat reste affiché après les interactions suivantes
+        last = st.session_state.get("last")
+        if last:
+            show_prediction(last["result"])
+        else:
+            st.info("Remplissez le formulaire puis cliquez sur « Analyser la transaction ».")
+
+
+def load_drift_summaries() -> dict[str, dict]:
+    """Lit les résumés JSON disponibles, indexés par source (relus à chaque affichage)."""
+    summaries = {}
+    for path in sorted(DRIFT_REPORTS_DIR.glob("drift_summary_*.json")):
+        summary = json.loads(path.read_text(encoding="utf-8"))
+        summaries[summary["source"]] = summary
+    return summaries
+
+
+def drift_scores_chart(columns: pd.DataFrame) -> alt.Chart:
+    """Score de drift de chaque colonne, coloré selon que le seuil est dépassé ou non."""
+    bars = alt.Chart(columns).mark_bar().encode(
+        x=alt.X("score:Q", title="Score de drift"),
+        y=alt.Y("column:N", sort="-x", title=None),
+        color=alt.Color(
+            "statut:N",
+            scale=alt.Scale(domain=["Drift", "Stable"], range=["#d62728", "#9e9e9e"]),
+            legend=alt.Legend(title=None, orient="bottom"),
+        ),
+        tooltip=[
+            alt.Tooltip("column:N", title="Colonne"),
+            alt.Tooltip("method:N", title="Méthode"),
+            alt.Tooltip("score:Q", title="Score", format=".3f"),
+            alt.Tooltip("threshold:Q", title="Seuil"),
+        ],
+    )
+    # Seuil de chaque colonne (souvent 0,1 pour toutes)
+    thresholds = alt.Chart(columns).mark_tick(color="black", thickness=2).encode(
+        x="threshold:Q",
+        y=alt.Y("column:N", sort=alt.EncodingSortField("score", order="descending")),
+    )
+    return (bars + thresholds).properties(height=alt.Step(18))
+
+
+def drift_page() -> None:
+    st.title("Suivi du drift")
+    st.caption(
+        "Comparaison des transactions reçues en production aux données d'entraînement (Evidently). "
+        "Les rapports sont générés par le notebook drift_analysis."
+    )
+
+    summaries = load_drift_summaries()
+    if not summaries:
+        st.info(
+            f"Aucun rapport de drift trouvé dans {DRIFT_REPORTS_DIR}. "
+            "Exécutez le notebook notebooks/drift_analysis.ipynb pour les générer."
+        )
+        return
+
+    source = st.selectbox(
+        "Données analysées",
+        list(summaries),
+        format_func=lambda name: DRIFT_SOURCES.get(name, name),
+        width=450,
+    )
+    summary = summaries[source]
+
+    st.caption(
+        f"Rapport généré le {summary['generated_at'].replace('T', ' à ')} · "
+        f"{summary['current_rows']:,} transactions analysées du {summary['period_start']} au {summary['period_end']} · "
+        f"référence : {summary['reference_rows']:,} transactions d'entraînement".replace(",", " ")
+    )
+
+    # Verdict global
+    if summary["dataset_drift"]:
+        st.error("Drift du jeu de données détecté : un réentraînement du modèle est à envisager.", icon="🚨")
+    elif summary["prediction_drift"] or summary["drifted_columns"] > 0:
+        st.warning(
+            "Drift détecté sur une partie des variables : à surveiller, le seuil global n'est pas atteint.",
+            icon="⚠️",
+        )
+    else:
+        st.success("Aucun drift détecté : les données sont comparables à celles de l'entraînement.", icon="✅")
+
+    col0, col1, col2, col3 = st.columns(4, border=True)
+    col0.metric("Transactions analysées", f"{summary['current_rows']:,}".replace(",", " "))
+    col1.metric("Colonnes en drift", f"{summary['drifted_columns']} / {summary['total_columns']}")
+    col2.metric(
+        "Part de colonnes en drift",
+        f"{summary['drift_share']:.0%}",
+        help=f"Le jeu de données est déclaré en drift au-delà de {summary['drift_share_threshold']:.0%}.",
+    )
+    col3.metric(
+        "Drift des prédictions",
+        "Oui" if summary["prediction_drift"] else "Non",
+        help="Drift de la probabilité de fraude prédite par le modèle.",
+    )
+
+    columns = pd.DataFrame(summary["columns"])
+    columns["statut"] = columns["drift_detected"].map({True: "Drift", False: "Stable"})
+
+    chart_column, table_column = st.columns(2, gap="large")
+    with chart_column:
+        st.subheader("Score de drift par colonne")
+        st.caption("Le trait noir indique le seuil de chaque colonne : au-delà, Evidently considère qu'elle dérive.")
+        st.altair_chart(drift_scores_chart(columns), width="stretch")
+
+    with table_column:
+        st.subheader("Détail par colonne")
+        st.caption("Colonnes triées de la plus à la moins dérivante.")
+        st.dataframe(
+            columns[["column", "type", "method", "score", "threshold", "drift_detected"]],
+            column_config={
+                "column": "Colonne",
+                "type": "Type",
+                "method": "Méthode",
+                "score": st.column_config.NumberColumn("Score", format="%.3f"),
+                "threshold": "Seuil",
+                "drift_detected": "Drift",
+            },
+            hide_index=True,
+            width="stretch",
+            height=35 * (len(columns) + 1) + 3,  # toutes les lignes visibles, sans défilement
+        )
+
+
+def main() -> None:
+    st.set_page_config(page_title="Détection de fraude bancaire", page_icon="💳", layout="wide")
+
+    # Streamlit efface l'état d'un widget absent de la page affichée :
+    # on le réaffecte pour garder le formulaire rempli en changeant de page.
+    for key in FORM_KEYS:
+        if key in st.session_state:
+            st.session_state[key] = st.session_state[key]
+
+    page = st.navigation([
+        st.Page(prediction_page, title="Prédiction", icon="💳", url_path="prediction", default=True),
+        st.Page(drift_page, title="Suivi du drift", icon="📈", url_path="drift"),
+    ])
+
+    with st.sidebar:
+        st.header("API")
+        if api_is_alive():
+            st.success(f"Connectée ({API_URL})")
+        else:
+            st.error(f"Injoignable ({API_URL})")
+
+    page.run()
 
 
 main()

@@ -53,9 +53,21 @@ class TestApi:
         assert response.status_code == 200
 
         result = response.json()
-        assert result.keys() == {"prediction", "probability"}
+        assert result.keys() == {"prediction", "probability", "threshold"}
         assert result["prediction"] in (0, 1)
         assert 0 <= result["probability"] <= 1
+        assert 0 < result["threshold"] < 1
+
+    def test_predict_applies_business_threshold(self, get_random_context):
+        """La classe prédite doit découler du seuil métier des métadonnées, pas du seuil par défaut de 0.5."""
+        with open(base_dir / 'models/credit_card_fraud_classificator_metadata.json', encoding='utf-8') as f:
+            expected_threshold = json.load(f)['threshold']
+
+        response = client.post("/predict", json=get_random_context, headers=headers)
+        result = response.json()
+
+        assert result["threshold"] == expected_threshold
+        assert result["prediction"] == int(result["probability"] >= expected_threshold)
 
     def test_predict_without_id(self, get_random_context):
         """L'id est optionnel : il n'est pas utilisé par le modèle."""

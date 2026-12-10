@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -51,21 +52,38 @@ def load_artifact(path: Path):
         raise FileNotFoundError(f"Artefact introuvable : {path}")
     return joblib.load(path)
 
+
+def load_threshold(path: Path) -> float:
+    """Lit le seuil de décision exporté dans les métadonnées du modèle (notebook treshold_and_analysis)."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Métadonnées du modèle introuvables : {path}")
+
+    with open(path, encoding="utf-8") as f:
+        metadata = json.load(f)
+
+    if "threshold" not in metadata:
+        raise KeyError(f"Aucun seuil de décision ('threshold') dans {path} : exécuter l'export du notebook treshold_and_analysis.")
+
+    return float(metadata["threshold"])
+
 class CreditCardFraudTransactionPredictor:
     """Charge le modèle de détection de fraude et prédit le risque d'une transaction."""
 
     def __init__(self, model_name: str = "credit_card_fraud_classificator"):
         model_path = base_dir / "models" / f"{model_name}.joblib"
         self.model = load_artifact(model_path)
+        self.threshold = load_threshold(base_dir / "models" / f"{model_name}_metadata.json")
 
     def predict(self, context: TransactionContextModel) -> dict:
-        """Prédit si la transaction est frauduleuse et renvoie la classe prédite et la probabilité de fraude."""
+        """Prédit si la transaction est frauduleuse et renvoie la classe prédite, la probabilité de fraude et le seuil appliqué."""
         data = format_data_for_ml_model(context)
 
-        prediction = self.model.predict(data)
-        probability = self.model.predict_proba(data)
+        # On n'utilise pas model.predict(), qui applique le seuil par défaut de 0.5 :
+        # la décision repose sur le seuil métier choisi pour minimiser le coût total de la fraude.
+        probability = float(self.model.predict_proba(data)[0][1])
 
         return {
-            "prediction": int(prediction[0]),
-            "probability": float(probability[0][1]),
+            "prediction": int(probability >= self.threshold),
+            "probability": probability,
+            "threshold": self.threshold,
         }
